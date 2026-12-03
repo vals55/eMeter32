@@ -19,6 +19,7 @@ static const char *TAG = "pulses";
 static pcnt_unit_handle_t s_unit[PULSE_CH_COUNT];
 static uint32_t s_base[PULSE_CH_COUNT];
 static bool s_restored[PULSE_CH_COUNT];
+static bool s_provisional[PULSE_CH_COUNT];     /* base из запасных значений, не подтвержден */
 static bool s_dirty[PULSE_CH_COUNT];          /* нужно уведомить даже если total не менялся */
 static uint32_t s_last_total[PULSE_CH_COUNT];
 static uint32_t s_coeff;
@@ -39,6 +40,7 @@ esp_err_t pulse_counter_get(pulse_ch_t ch, pulse_counter_data_t *out) {
     uint32_t session = read_session(ch);
     uint32_t base = s_base[ch];
     bool restored = s_restored[ch];
+    bool prov = s_provisional[ch];
     uint32_t coeff = s_coeff;
     xSemaphoreGive(s_lock);
 
@@ -49,10 +51,36 @@ esp_err_t pulse_counter_get(pulse_ch_t ch, pulse_counter_data_t *out) {
     out->total = (uint32_t)total;
     out->kwh = (double)(uint32_t)total / (double)coeff;
     out->restored = restored;
+    out->provisional = prov;
     return ESP_OK;
 }
 
 esp_err_t pulse_counter_restore(pulse_ch_t ch, uint32_t pulses) {
+    if (!s_started || ch >= PULSE_CH_COUNT) return ESP_ERR_INVALID_ARG;
+    esp_err_t e = ESP_OK;
+    bool replaced = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    uint32_t session = read_session(ch);
+    if (s_restored[ch] && !s_provisional[ch]) {
+        e = ESP_ERR_INVALID_STATE;
+    } else if ((uint64_t)pulses + session > UINT32_MAX) {
+        e = ESP_ERR_INVALID_ARG;
+    } else {
+        replaced = s_restored[ch];          /* заменяем предварительное значение */
+        s_base[ch] = pulses;
+        s_restored[ch] = true;
+        s_provisional[ch] = false;
+        s_dirty[ch] = true;
+    }
+    xSemaphoreGive(s_lock);
+    if (e == ESP_OK) {
+        ESP_LOGI(TAG, "E%d restored%s: base=%lu session=%lu", ch + 1, replaced ? " (replaced fallback)" : "",
+                 (unsigned long)pulses, (unsigned long)session);
+    }
+    return e;
+}
+
+esp_err_t pulse_counter_restore_fallback(pulse_ch_t ch, uint32_t pulses) {
     if (!s_started || ch >= PULSE_CH_COUNT) return ESP_ERR_INVALID_ARG;
     esp_err_t e = ESP_OK;
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -64,10 +92,25 @@ esp_err_t pulse_counter_restore(pulse_ch_t ch, uint32_t pulses) {
     } else {
         s_base[ch] = pulses;
         s_restored[ch] = true;
+        s_provisional[ch] = true;
         s_dirty[ch] = true;
     }
     xSemaphoreGive(s_lock);
-    if (e == ESP_OK) ESP_LOGI(TAG, "E%d restored: base=%lu session=%lu", ch + 1, (unsigned long)pulses, (unsigned long)session);
+    if (e == ESP_OK) ESP_LOGW(TAG, "E%d fallback base=%lu (provisional) session=%lu", ch + 1, (unsigned long)pulses, (unsigned long)session);
+    return e;
+}
+
+esp_err_t pulse_counter_confirm(pulse_ch_t ch) {
+    if (!s_started || ch >= PULSE_CH_COUNT) return ESP_ERR_INVALID_ARG;
+    esp_err_t e = ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_restored[ch] && s_provisional[ch]) {
+        s_provisional[ch] = false;
+        s_dirty[ch] = true;                 /* уведомить и опубликовать */
+        e = ESP_OK;
+    }
+    xSemaphoreGive(s_lock);
+    if (e == ESP_OK) ESP_LOGW(TAG, "E%d fallback base confirmed", ch + 1);
     return e;
 }
 
@@ -76,6 +119,7 @@ esp_err_t pulse_counter_set_total(pulse_ch_t ch, uint32_t pulses) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_base[ch] = pulses;
     s_restored[ch] = true;
+    s_provisional[ch] = false;
     s_dirty[ch] = true;
     esp_err_t e = pcnt_unit_clear_count(s_unit[ch]);      /* session = 0 */
     xSemaphoreGive(s_lock);
@@ -198,7 +242,7 @@ esp_err_t pulse_counter_start(const pulse_counter_cfg_t *cfg) {
                  (unsigned long)cfg->coeff, cfg->count_falling ? "falling" : "rising");
     }
     s_started = true;
-    return xTaskCreate(notify_task, "pulses", 3072, NULL, 4, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    return xTaskCreate(notify_task, "pulses", 4096, NULL, 4, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
  

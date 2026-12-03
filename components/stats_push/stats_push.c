@@ -1,6 +1,7 @@
 // Copyright 2026 vals. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "stats_push.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -24,6 +25,17 @@ static const char *TAG = "stats";
 
 static char s_body[640];
 
+/* Безопасное дописывание в буфер: при нехватке места o становится >= n, и build_json вернет -1 */
+static void app(char *out, size_t n, int *o, const char *fmt, ...) {
+    if (*o < 0 || (size_t)*o >= n) { *o = (int)n; return; }
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(out + *o, n - (size_t)*o, fmt, ap);
+    va_end(ap);
+    if (r < 0 || (size_t)r >= n - (size_t)*o) *o = (int)n;
+    else *o += r;
+}
+
 static int build_json(char *out, size_t n) {
     const settings_t *c = settings_get();
     pzem_data_t p;
@@ -32,26 +44,27 @@ static int build_json(char *out, size_t n) {
     bool e1ok = pulse_counter_get(PULSE_CH_E1, &e1) == ESP_OK;
     bool e2ok = pulse_counter_get(PULSE_CH_E2, &e2) == ESP_OK;
     time_t ts = ntp_sync_is_synced() ? time(NULL) : 0;
+    int o = 0;
 
-    int o = snprintf(out, n,
+    app(out, n, &o,
         "{\"device\":\"%s\",\"fw\":\"%s\",\"ts\":%lld,\"uptime_s\":%lld,\"rssi\":%d,\"pzem\":",
         c->hostname, FIRMWARE_VERSION, (long long)ts,
         (long long)(esp_timer_get_time() / 1000000), wifi_mgr_rssi());
     if (p.valid) {
-        o += snprintf(out + o, n - o,
+        app(out, n, &o,
             "{\"valid\":true,\"voltage\":%.1f,\"current\":%.3f,\"power\":%.1f,"
             "\"energy_kwh\":%.2f,\"frequency\":%.1f,\"pf\":%.2f,\"errors\":%lu}",
             p.voltage, p.current, p.power, p.energy_kwh + c->energy_offset, p.frequency, p.power_factor,
             (unsigned long)p.error_count);
     } else {
-        o += snprintf(out + o, n - o, "{\"valid\":false,\"errors\":%lu}", (unsigned long)p.error_count);
+        app(out, n, &o, "{\"valid\":false,\"errors\":%lu}", (unsigned long)p.error_count);
     }
-    o += snprintf(out + o, n - o, ",\"e1_kwh\":");
-    o += e1ok ? snprintf(out + o, n - o, "%.2f", e1.kwh) : snprintf(out + o, n - o, "null");
-    o += snprintf(out + o, n - o, ",\"e2_kwh\":");
-    o += e2ok ? snprintf(out + o, n - o, "%.2f", e2.kwh) : snprintf(out + o, n - o, "null");
-    o += snprintf(out + o, n - o, "}");
-    return o >= (int)n ? -1 : o;
+    app(out, n, &o, ",\"e1_kwh\":");
+    if (e1ok) app(out, n, &o, "%.2f", e1.kwh); else app(out, n, &o, "null");
+    app(out, n, &o, ",\"e2_kwh\":");
+    if (e2ok) app(out, n, &o, "%.2f", e2.kwh); else app(out, n, &o, "null");
+    app(out, n, &o, "}");
+    return (size_t)o >= n ? -1 : o;
 }
 
 static esp_err_t stats_send_once(void) {

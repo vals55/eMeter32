@@ -203,5 +203,5 @@ esp_err_t pzem_start(uart_port_t uart, gpio_num_t tx, gpio_num_t rx) {
     if (e != ESP_OK) return e;
     e = uart_set_pin(uart, tx, rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (e != ESP_OK) return e;
-    return xTaskCreate(pzem_task, "pzem", 3072, NULL, 4, &s_task) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    return xTaskCreate(pzem_task, "pzem", 4096, NULL, 4, &s_task) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }

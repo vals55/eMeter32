@@ -37,6 +37,7 @@ typedef struct {
     uint32_t total;            /* base + session, импульсы */
     double   kwh;              /* total / coeff */
     bool     restored;         /* base уже получен с MQTT (или задан коррекцией) */
+    bool     provisional;      /* base взят из запасных начальных значений и еще может быть заменен retained-значением */
 } pulse_counter_data_t;
 
 /* Вызывается из служебной задачи, когда total или коэффициент изменились (не чаще раза в секунду) */
@@ -50,8 +51,20 @@ esp_err_t pulse_counter_get(pulse_ch_t ch, pulse_counter_data_t *out);
  * ПРЕДЫДУЩИМ запуском (первое retained-сообщение). Применяется один раз за запуск:
  * повторный вызов вернет ESP_ERR_INVALID_STATE, чтобы повторная доставка retained-сообщения
  * (уже включающего session) не удвоила счет. Если коррекция уже была, восстановление игнорируется.
+ * Исключение: если base был задан pulse_counter_restore_fallback() и еще не подтвержден
+ * (provisional), первое retained-значение заменяет его.
  */
 esp_err_t pulse_counter_restore(pulse_ch_t ch, uint32_t pulses);
+
+/*
+ * Предварительный base из запасных начальных значений (retained-значения нет или оно не пришло).
+ * Канал считается восстановленным, но provisional=true: публиковать его нельзя, пока не вызван
+ * pulse_counter_confirm(). Возвращает ESP_ERR_INVALID_STATE, если канал уже восстановлен.
+ */
+esp_err_t pulse_counter_restore_fallback(pulse_ch_t ch, uint32_t pulses);
+
+/* Подтверждает предварительный base (retained-значения нет): дальше он обычный. ESP_ERR_INVALID_STATE, если подтверждать нечего. */
+esp_err_t pulse_counter_confirm(pulse_ch_t ch);
 
 /*
  * Коррекция текущего значения канала (команда из HA): base = pulses, session = 0.

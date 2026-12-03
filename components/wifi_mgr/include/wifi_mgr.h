@@ -13,7 +13,7 @@
    1: AP и после 10 неудач при потере связи. */
 #define WIFI_AP_AFTER_LINK_LOSS 0
 
-#define WIFI_TX_POWER_STA   60   /* рабочий режим: 15 дБм (для проверки; было 34 = 8,5 дБм) */
+#define WIFI_TX_POWER_STA   44   /* рабочий режим: 11 дБм (единицы 0,25 дБм). При RSSI около -25 дБм запаса с избытком; меньше пики тока */
 #define WIFI_TX_POWER_AP    34   /* портал: 8,5 дБм */
 
 typedef enum {

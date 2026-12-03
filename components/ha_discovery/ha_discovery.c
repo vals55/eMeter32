@@ -175,9 +175,22 @@ static const char *reset_reason_str(void) {
     }
 }
 
-/* Атрибуты сенсора RSSI: ip, mac, chip_id, reset_reason, uptime_s, heap_min */
+/* Минимальный остаток стека (байт за всё время работы) по задачам: stk_<имя>. Малое значение (< ~400) = стек пора увеличить.
+   sys_evt/esp_timer/tiT - системные задачи, в них выполняются обработчики событий Wi-Fi и таймеры. */
+static const char *const STACK_TASKS[] = {
+    "main", "sys_evt", "esp_timer", "tiT", "mqtt_task", "mqtt_wd", "pulses", "pzem", "ha", "stats", "display", "button", "httpd",
+};
+
+static void sb_stacks(sb_t *s) {
+    for (size_t i = 0; i < sizeof(STACK_TASKS) / sizeof(STACK_TASKS[0]); i++) {
+        TaskHandle_t h = xTaskGetHandle(STACK_TASKS[i]);
+        if (h) sb_add(s, "\"stk_%s\":%lu,", STACK_TASKS[i], (unsigned long)uxTaskGetStackHighWaterMark(h));
+    }
+}
+
+/* Атрибуты сенсора RSSI: ip, mac, chip_id, reset_reason, uptime_s, heap_min, stk_* */
 static void publish_rssi_attributes(void) {
-    char buf[320], t[256], ip[20], m[20];
+    char buf[640], t[256], ip[20], m[20];
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(m, sizeof(m), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -190,6 +203,7 @@ static void publish_rssi_attributes(void) {
     sb_kv(&s, "reset_reason", reset_reason_str());
     sb_add(&s, "\"uptime_s\":%lu,", (unsigned long)(esp_timer_get_time() / 1000000LL));
     sb_add(&s, "\"heap_min\":%lu,", (unsigned long)esp_get_minimum_free_heap_size());
+    sb_stacks(&s);
     sb_trim_comma(&s);
     sb_add(&s, "}");
     if (s.len >= s.cap) return;
@@ -200,7 +214,7 @@ static void publish_rssi_attributes(void) {
 static void publish_channel(int ch) {
     char v[40], tid[40], t[256], buf[160];
     pulse_counter_data_t d;
-    if (pulse_counter_get((pulse_ch_t)ch, &d) != ESP_OK || !d.restored) return;   /* пока не восстановлено - не публикуем */
+    if (pulse_counter_get((pulse_ch_t)ch, &d) != ESP_OK || !d.restored || d.provisional) return;   /* пока не восстановлено или значение предварительное - не публикуем */
 
     s_pub_bucket[ch] = energy_bucket(d.total);      /* запоминаем, что опубликовано */
     s_pub_have[ch] = true;
@@ -402,8 +416,21 @@ static void on_ota_state(bool active) {
     publish_ota_state();
 }
 
+/* true, если все каналы имеют подтвержденное значение (иначе перезагрузка после OTA может потерять счет) */
+static bool counters_ready(void) {
+    for (int ch = 0; ch < CHANNEL_COUNT; ch++) {
+        pulse_counter_data_t d;
+        if (pulse_counter_get((pulse_ch_t)ch, &d) != ESP_OK || !d.restored || d.provisional) return false;
+    }
+    return true;
+}
+
 static void handle_ota_command(const char *val) {
     if (strcmp(val, "PRESS") != 0) return;
+    if (!counters_ready()) {
+        ESP_LOGW(TAG, "ota refused: counters are not restored/confirmed yet, try again in a minute");
+        return;
+    }
     esp_err_t e = ota_update_start();
     ESP_LOGI(TAG, "ota start -> %s", esp_err_to_name(e));
 }
@@ -521,43 +548,85 @@ static void on_message(const char *topic, const char *data, int len) {
     handle_command(id, data);
 }
 
-/* Запасной вариант: если после подключения к MQTT retained-значение счетчика не пришло
- * (первый запуск или оно удалено), берем начальные E1/E2 из настроек. Отсчет начинается
- * именно от подключения к брокеру, а не от старта МК: при недоступной сети счет идет в RAM
- * и позже складывается с retained-значением, а начальные значения не затирают сохраненные. */
-#define PULSE_RESTORE_WAIT_US (15ULL * 1000000ULL)
+/* Запасной вариант: если retained-значение счетчика не пришло (первый запуск или оно удалено), берем начальные
+ * E1/E2 из настроек. Чтобы не принять за "нет значения" обрыв связи, отсчет начинается только после SUBACK на подписки
+ * атрибутов и сбрасывается при потере соединения. Порядок:
+ *   1) SUBACK по всем каналам -> ждем PULSE_FALLBACK_WAIT_US (retained приходит сразу за SUBACK);
+ *   2) значение не пришло -> base = initial_E*, но предварительно (provisional, не публикуется);
+ *   3) еще PULSE_CONFIRM_WAIT_US при живом соединении -> значение подтверждается и публикуется.
+ * Пока значение предварительное, пришедшее retained-значение заменяет его (см. pulse_counter_restore). */
+#define PULSE_FALLBACK_WAIT_US (5ULL * 1000000ULL)
+#define PULSE_CONFIRM_WAIT_US  (10ULL * 1000000ULL)
 
 static esp_timer_handle_t s_restore_tm;
+static volatile uint8_t s_fb_stage;             /* 0 - ждем retained, 1 - предварительное значение применено */
+static int s_sub_id[CHANNEL_COUNT];             /* msg_id подписок на атрибуты, -1 - нет */
+static int s_suback_left;
 
-static void restore_initial_cb(void *arg) {
+static void restore_timer_cb(void *arg) {
     (void)arg;
+    if (!mqtt_mgr_is_connected()) {
+        s_fb_stage = 0;
+        return;
+    }
     const settings_t *c = settings_get();
-    /* для уже восстановленных каналов вернёт ESP_ERR_INVALID_STATE - это нормально */
-    pulse_counter_restore(PULSE_CH_E1, (uint32_t)((double)c->initial_E1 * c->coeff + 0.5));
-    pulse_counter_restore(PULSE_CH_E2, (uint32_t)((double)c->initial_E2 * c->coeff + 0.5));
+    if (s_fb_stage == 0) {
+        /* для уже восстановленных каналов вернет ESP_ERR_INVALID_STATE - это нормально */
+        pulse_counter_restore_fallback(PULSE_CH_E1, (uint32_t)((double)c->initial_E1 * c->coeff + 0.5));
+        pulse_counter_restore_fallback(PULSE_CH_E2, (uint32_t)((double)c->initial_E2 * c->coeff + 0.5));
+        s_fb_stage = 1;
+        esp_timer_start_once(s_restore_tm, PULSE_CONFIRM_WAIT_US);
+    } else {
+        pulse_counter_confirm(PULSE_CH_E1);
+        pulse_counter_confirm(PULSE_CH_E2);
+        s_fb_stage = 0;
+    }
 }
 
-static void arm_restore_fallback(void) {
+static void restore_timer_stop(void) {
+    if (s_restore_tm) esp_timer_stop(s_restore_tm);
+    s_fb_stage = 0;
+}
+
+static void restore_timer_arm(void) {
     if (!s_restore_tm) {
-        const esp_timer_create_args_t ta = { .callback = restore_initial_cb, .name = "pulse_fb" };
+        const esp_timer_create_args_t ta = { .callback = restore_timer_cb, .name = "pulse_fb" };
         if (esp_timer_create(&ta, &s_restore_tm) != ESP_OK) return;
     }
-    esp_timer_stop(s_restore_tm);               /* при повторном подключении отсчет заново */
-    esp_timer_start_once(s_restore_tm, PULSE_RESTORE_WAIT_US);
+    restore_timer_stop();
+    esp_timer_start_once(s_restore_tm, PULSE_FALLBACK_WAIT_US);
+}
+
+static void on_subscribed(int msg_id) {
+    for (int ch = 0; ch < CHANNEL_COUNT; ch++) {
+        if (s_sub_id[ch] == msg_id && msg_id >= 0) {
+            s_sub_id[ch] = -1;
+            if (--s_suback_left == 0) restore_timer_arm();
+            return;
+        }
+    }
+}
+
+static void on_disconnected(void) {
+    restore_timer_stop();
+    s_suback_left = 0;
+    for (int ch = 0; ch < CHANNEL_COUNT; ch++) s_sub_id[ch] = -1;
 }
 
 static void on_connected(void) {
     char t[256];
+    restore_timer_stop();
+    s_suback_left = 0;
     snprintf(t, sizeof(t), "%s/+/set", mqtt_mgr_base_topic());
     mqtt_mgr_subscribe(t, 1);
     for (int ch = 0; ch < CHANNEL_COUNT; ch++) {
         chan_attr_topic(ch, t, sizeof(t));
-        mqtt_mgr_subscribe(t, 1);
+        s_sub_id[ch] = mqtt_mgr_subscribe(t, 1);
+        if (s_sub_id[ch] >= 0) s_suback_left++;
     }
     if (settings_get()->mqtt_auto_discovery) publish_all_discovery();
-    publish_all_states();   /* каналы без восстановленного значения пропускаются */
+    publish_all_states();   /* каналы без подтвержденного значения пропускаются */
     publish_ota_state();
-    arm_restore_fallback();
 }
 
 /* ---------- Счётчик импульсов и периодическая публикация ---------- */
@@ -565,7 +634,7 @@ static void on_connected(void) {
 /* Публикуем не на каждый импульс, а когда меняется сотая доля кВт*ч (coeff/100 импульсов).
    Остальное уходит по периоду pzem_period_s (ha_task). */
 static void on_pulse(pulse_ch_t ch, const pulse_counter_data_t *d, void *arg) {
-    if (!d->restored || !mqtt_mgr_is_connected()) return;
+    if (!d->restored || d->provisional || !mqtt_mgr_is_connected()) return;
     if (s_pub_have[ch] && energy_bucket(d->total) == s_pub_bucket[ch]) return;
     publish_channel((int)ch);
 }
@@ -580,9 +649,11 @@ static void ha_task(void *arg) {
 
 esp_err_t ha_discovery_start(void) {
     mqtt_mgr_set_callbacks(on_connected, on_message);
+    mqtt_mgr_set_link_callbacks(on_subscribed, on_disconnected);
+    for (int ch = 0; ch < CHANNEL_COUNT; ch++) s_sub_id[ch] = -1;
     if (settings_get()->mqtt_host[0] == '\0') return ESP_OK;
     pulse_counter_set_callback(on_pulse, NULL);
     ota_update_set_state_cb(on_ota_state);
-    return xTaskCreate(ha_task, "ha", 5120, NULL, 3, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    return xTaskCreate(ha_task, "ha", 6144, NULL, 3, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
  
